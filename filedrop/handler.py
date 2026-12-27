@@ -3,7 +3,7 @@ import json
 import mimetypes
 import os
 import re
-import socket
+import io
 import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, urlsplit
@@ -14,6 +14,7 @@ from .assets import load_asset, CONTENT_TYPES
 from .security import compare_pin
 from .multipart import MultipartSaver, parse_boundary, MultipartError
 from .archive import build_zip
+from .connection import CancellableSocketIO
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -25,9 +26,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _interrupt(self):
+    def setup(self):
+        self.connection = self.request
+        with self.server.clients_lock:
+            self.cancel_event = self.server.clients[self.connection]
+        self.rfile = io.BufferedReader(CancellableSocketIO(self.connection, self.cancel_event))
+        self.wfile = CancellableSocketIO(self.connection, self.cancel_event)
+
+    def handle(self):
         try:
-            self.connection.shutdown(socket.SHUT_RDWR)
+            super().handle()
         except OSError:
             pass
 
@@ -206,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = "application/octet-stream"
             disp = "inline" if inline else "attachment"
             extra["Content-Disposition"] = f"{disp}; filename*=UTF-8''{quote(entry.name, safe='')}"
-            with self.state.transfers.track("Скачивание: " + entry.name, length, self._interrupt) as op:
+            with self.state.transfers.track("Скачивание: " + entry.name, length, self.cancel_event) as op:
                 self._headers(206 if header else 200, ctype, length, extra)
                 file.seek(start)
                 self._stream(file, length, op)
@@ -229,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
         if not entries or any(e is None for e in entries):
             return self.error("Файлы не найдены", 404)
         with self.state.transfers.track("Создание ZIP", sum(e.size for e in entries),
-                                        self._interrupt) as op:
+                                        self.cancel_event) as op:
             with build_zip(entries, op) as tmp:
                 size = tmp.seek(0, os.SEEK_END)
                 tmp.seek(0)
@@ -259,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         if not ctype.lower().startswith("multipart/form-data") or not boundary:
             return self.error("Ожидается multipart/form-data")
         length = self._length()
-        with self.state.transfers.track("Получение файлов", length, self._interrupt) as op:
+        with self.state.transfers.track("Получение файлов", length, self.cancel_event) as op:
             saved = MultipartSaver(self.rfile, length, boundary, self.state.store, op).parse()
             if not saved:
                 return self.error("Файлы не выбраны")

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from filedrop.assets import ASSETS, load_asset
 from filedrop.config import CHUNK
+from filedrop.connection import POLL_INTERVAL
 from filedrop.network import list_local_ips
 from filedrop.server import start_server
 from filedrop.state import SessionState
@@ -96,10 +97,35 @@ class ServerTests(unittest.TestCase):
         self.wait_for(lambda:not self.state.transfers.snapshot())
         self.assertEqual(list(self.store.temp.iterdir()),[])
         with begin() as sock:
+            # Wait until a part actually exists, so cleanup is exercised even
+            # if the request header arrived before the rest of the payload.
+            self.wait_for(lambda:bool(list(self.store.temp.glob("*.part"))))
             self.state.transfers.cancel_all()
             self.wait_for(lambda:not self.state.transfers.snapshot())
+            try:
+                self.assertEqual(sock.recv(4096),b"")
+            except (ConnectionResetError, ConnectionAbortedError):
+                # TCP may reset when the server closes with unread data.
+                pass
         self.assertEqual(self.store.list(),[])
         self.assertEqual(list(self.store.temp.iterdir()),[])
+
+    def test_slow_upload_survives_poll_timeouts(self):
+        raw=body([("slow.txt",b"data")])
+        with socket.create_connection(("127.0.0.1",self.port),timeout=5) as sock:
+            sock.sendall((f"POST /upload HTTP/1.1\r\nHost: localhost\r\n"
+                f"Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n"
+                f"Content-Length: {len(raw)}\r\n\r\n").encode())
+            self.wait_for(lambda:bool(self.state.transfers.snapshot()))
+            sock.sendall(raw[:10])
+            time.sleep(POLL_INTERVAL*3)
+            sock.sendall(raw[10:])
+            import http.client
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                self.assertEqual(response.status,200)
+                self.assertTrue(json.load(response)["ok"])
+        self.assertEqual(self.download("slow.txt").read(),b"data")
 
     def test_ranges(self):
         self.upload(("range.txt",b"0123456789"))
@@ -192,7 +218,8 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(),b"original")
             self.assertTrue(original.saved)
             added=self.store.import_file(existing)
-            self.assertEqual(added.path,existing)
+            # Windows TEMP can use an 8.3 alias (RUNNER~1); compare file identity.
+            self.assertTrue(added.path.samefile(existing))
             self.assertTrue(added.saved)
             self.post("/api/delete",{"name":added.name}).close()
             self.assertEqual(existing.read_text(),"untouched")
@@ -221,6 +248,32 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(self.server.stop())
         self.assertFalse(self.state.transfers.snapshot())
         self.assertEqual(list(self.store.temp.iterdir()),[])
+
+    def test_stop_idle_connection(self):
+        # A client may connect without sending any HTTP request at all.
+        with socket.create_connection(("127.0.0.1",self.port),timeout=5) as sock:
+            self.wait_for(lambda:bool(self.server.clients))
+            self.assertTrue(self.server.stop())
+            self.assertEqual(sock.recv(4096),b"")
+        self.assertFalse(self.server.clients)
+
+    def test_cancel_stalled_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            large=Path(folder,"large.bin")
+            with large.open("wb") as file:
+                file.truncate(64*1024*1024)
+            self.store.import_file(large)
+            with socket.socket() as sock:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+                sock.settimeout(5)
+                sock.connect(("127.0.0.1",self.port))
+                sock.sendall(b"GET /dl?name=large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                self.wait_for(lambda:bool(self.state.transfers.snapshot()))
+                time.sleep(POLL_INTERVAL*2)
+                self.assertTrue(self.state.transfers.snapshot())
+                self.state.transfers.cancel_all()
+                self.wait_for(lambda:not self.state.transfers.snapshot())
+            self.assertEqual(large.stat().st_size,64*1024*1024)
 
     def test_network_fallback(self):
         with patch("filedrop.network._primary_ip",return_value=None), patch("filedrop.network._adapter_ips",return_value=[]), patch("socket.getaddrinfo",side_effect=OSError):

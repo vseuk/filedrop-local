@@ -9,14 +9,13 @@ class TransferCancelled(Exception):
     pass
 
 class Transfer:
-    def __init__(self, label, total, interrupt=None):
+    def __init__(self, label, total, cancel_event=None):
         self.id = uuid.uuid4().hex
         self.label = label
         self.total = total
         self.done = 0
         self.started = time.monotonic()
-        self.cancelled = threading.Event()
-        self.interrupt = interrupt
+        self.cancelled = cancel_event if cancel_event is not None else threading.Event()
 
     def check(self):
         if self.cancelled.is_set():
@@ -28,8 +27,6 @@ class Transfer:
 
     def cancel(self):
         self.cancelled.set()
-        if self.interrupt:
-            self.interrupt()
 
 class Transfers:
     def __init__(self):
@@ -38,8 +35,8 @@ class Transfers:
         self.accepting = True
 
     @contextlib.contextmanager
-    def track(self, label, total, interrupt=None, internal=False):
-        op = Transfer(label, total, interrupt)
+    def track(self, label, total, cancel_event=None, internal=False):
+        op = Transfer(label, total, cancel_event)
         with self.lock:
             if not self.accepting and not internal:
                 raise TransferCancelled("Сессия завершается")

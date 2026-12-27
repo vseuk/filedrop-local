@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer
 from .assets import preload_assets
 from .config import MAX_PORT_TRIES
 from .handler import Handler
+from .connection import POLL_INTERVAL
 
 class FileDropHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
@@ -14,7 +15,7 @@ class FileDropHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, state):
         self.state = state
-        self.clients = set()
+        self.clients = {}
         self.clients_lock = threading.Condition()
         self.stopping = False
         super().__init__(address, Handler)
@@ -25,17 +26,17 @@ class FileDropHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
     def process_request(self, request, client_address):
-        request.settimeout(30)
+        request.settimeout(POLL_INTERVAL)
         with self.clients_lock:
             if self.stopping:
                 self.shutdown_request(request)
                 return
-            self.clients.add(request)
+            self.clients[request] = threading.Event()
         try:
             super().process_request(request, client_address)
         except BaseException:
             with self.clients_lock:
-                self.clients.discard(request)
+                self.clients.pop(request, None)
                 self.clients_lock.notify_all()
             raise
 
@@ -44,23 +45,20 @@ class FileDropHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             with self.clients_lock:
-                self.clients.discard(request)
+                self.clients.pop(request, None)
                 self.clients_lock.notify_all()
 
     def stop(self):
-        """Stop accepts, interrupt idle/active sockets, then wait for handlers."""
+        """Stop accepts, signal idle/active handlers, then wait for cleanup."""
         with self.clients_lock:
             already_stopping = self.stopping
             self.stopping = True
+            for cancelled in self.clients.values():
+                cancelled.set()
         if not already_stopping:
             self.shutdown()
             self.server_close()
         with self.clients_lock:
-            for client in tuple(self.clients):
-                try:
-                    client.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
             return self.clients_lock.wait_for(lambda: not self.clients, timeout=10)
 
 def start_server(ip, port, state, tries=MAX_PORT_TRIES):
