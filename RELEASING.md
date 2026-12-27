@@ -1,20 +1,22 @@
-# Публикация релиза
+# Публикация FileDrop Local 2.1.0
 
-1. Создайте пустой репозиторий на GitHub, например `filedrop-local`.
-2. В этой папке выполните:
+Не создавайте новый репозиторий и не выполняйте повторно git init или remote add.
+Обновите существующий репозиторий, сохранив его историю.
+
+1. В GitHub Desktop выберите `filedrop-local`, ветку main и нажмите **Fetch origin**, затем **Pull origin**, если доступно.
+2. Убедитесь, что все изменения сохранены. Если используется подготовленный патч, примените его из Git Bash в корне репозитория: `git apply --check путь-к-патчу`, затем `git apply путь-к-патчу`. В GitHub Desktop проверьте Changes, создайте коммит и нажмите **Push origin**.
+3. На GitHub откройте **Actions → Windows release**. Дождитесь зелёных build и clean-windows-test. В Artifacts доступен ZIP с исполняемым файлом; можно протестировать лично до публикации.
+4. Когда проверка закончилась, в Git Bash выполните:
 
 ```bash
-git init -b main
-git add .
-git commit -m "Release v2.0.0"
-git tag -a v2.0.0 -m "FileDrop Local v2.0.0"
-git remote add origin https://github.com/<username>/filedrop-local.git
-git push -u origin main --follow-tags
+git tag -a v2.1.0 -m "FileDrop Local v2.1.0"
+git push origin v2.1.0
 ```
 
-После отправки тега workflow `Windows release` соберёт `FileDrop.exe` на
-Windows x64 и создаст GitHub Release с EXE и ZIP-архивом.
+5. Откройте Actions. После успешной сборки и проверки тегового запуска появится [Release v2.1.0](https://github.com/vseuk/filedrop-local/releases/tag/v2.1.0) с `FileDrop.exe` и ZIP.
 
-Для ручного запуска сборки откройте вкладку **Actions**, выберите workflow
-`Windows release` и нажмите **Run workflow**. Ручной запуск сохраняет EXE как
-artifact, но не создаёт публичный Release без тега.
+Если сборка не удалась, откройте лог красного шага. При исправлениях после опубликования используйте новую версию; не перезаписывайте уже опубликованные теги. Публичность репозитория задаётся отдельно в Settings → General → Danger Zone → Change repository visibility. Смена публичности не требуется для сборки на Actions, но нужна для общедоступного Release.
+
+## Проверка на Windows
+
+Workflow запускает EXE в новой директории Windows, не устанавливая зависимости проекта и не извлекая исходники. Проверяются HTTP, ресурсы, передача, QR, инициализация TkDND, открытие и повторное открытие окон, обработка Tcl-списка файлов, очистка временного каталога и отсутствие data. Это автоматический smoke test, не полная проверка физического перетаскивания, масштабирования всех мониторов, Wi-Fi или iPhone. Перед публичным релизом рекомендуется личный тест на Windows и телефоне.

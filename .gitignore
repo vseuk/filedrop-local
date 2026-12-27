@@ -10,10 +10,8 @@ build/
 dist/
 *.spec.bak
 
-# Local application data
-data/config.local.json
-data/downloads/*
-!data/downloads/.gitkeep
+# Legacy application data (never committed, not used by 2.1)
+data/
 
 # Editors and OS files
 .idea/

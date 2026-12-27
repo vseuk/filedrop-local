@@ -1,156 +1,147 @@
-"""Потоковый разбор multipart/form-data с записью файлов сразу на диск.
+"""Bounded streaming multipart parser with transaction-like publication.
 
-Тело запроса может быть гигабайтным, поэтому оно никогда не загружается в
-память целиком: читаем кусками по CHUNK и пишем файлы по мере поступления.
+All file parts are staged first, and published only after the final boundary
+and the declared body length have been verified.
 """
-
-import os
+import re
+from email.message import Message
+from pathlib import Path
 
 from .config import CHUNK
-from .security import sanitize_filename, unique_name
-
+from .storage import stage_file
 
 class MultipartError(Exception):
     pass
 
-
 def parse_boundary(content_type):
-    """Достаёт boundary из заголовка Content-Type, либо None."""
-    for part in content_type.split(";"):
-        part = part.strip()
-        if part.startswith("boundary="):
-            return part.split("=", 1)[1].strip('"').encode()
-    return None
-
+    msg = Message()
+    msg["Content-Type"] = content_type
+    value = msg.get_param("boundary")
+    if not isinstance(value, str) or not re.fullmatch(r"[ -~]{1,70}", value):
+        return None
+    return value.encode("ascii")
 
 class MultipartSaver:
-    """Разбирает тело и сохраняет файловые части в folder. parse() -> [{name,size}]."""
-
-    def __init__(self, rfile, length, boundary, folder, on_progress=None):
+    def __init__(self, rfile, length, boundary, store, operation):
         self.rfile = rfile
-        self.remaining = max(0, length)
-        self.total = max(0, length)
+        self.remaining = length
         self.delim = b"--" + boundary
-        self.folder = folder
-        self.on_progress = on_progress
+        self.store = store
+        self.operation = operation
+        self.folder = store.target()
         self.buf = b""
 
-    # -- буфер ------------------------------------------------------------
-
-    def _fill(self, need):
-        """Дочитывает поток, пока в буфере не наберётся need байт (или конец тела)."""
-        while len(self.buf) < need and self.remaining > 0:
-            chunk = self.rfile.read(min(CHUNK, self.remaining))
-            if not chunk:
-                self.remaining = 0
-                break
-            self.remaining -= len(chunk)
-            self.buf += chunk
-            if self.on_progress:
-                self.on_progress(self.total - self.remaining, self.total)
-
     def _grow(self):
-        """Подтягивает ещё данные. True, если буфер вырос."""
-        before = len(self.buf)
-        self._fill(len(self.buf) + CHUNK)
-        return len(self.buf) != before
+        self.operation.check()
+        if self.remaining == 0:
+            return False
+        read = getattr(self.rfile, "read1", self.rfile.read)
+        chunk = read(min(CHUNK, self.remaining))
+        if not chunk:
+            raise MultipartError("Передача прервана")
+        self.remaining -= len(chunk)
+        self.buf += chunk
+        self.operation.advance(len(chunk))
+        return True
 
-    def _read_line(self):
-        """Возвращает одну строку (без CRLF) из заголовков части."""
-        while b"\r\n" not in self.buf and self._grow():
-            pass
-        line, sep, rest = self.buf.partition(b"\r\n")
-        if not sep:
-            self.buf = b""
-            return line
-        self.buf = rest
+    def _need(self, n):
+        while len(self.buf) < n:
+            if not self._grow():
+                raise MultipartError("Неполный multipart-запрос")
+
+    def _line(self):
+        while b"\r\n" not in self.buf:
+            if len(self.buf) > 65536 or not self._grow():
+                raise MultipartError("Некорректный заголовок файла")
+        line, _, self.buf = self.buf.partition(b"\r\n")
+        if len(line) > 65536:
+            raise MultipartError("Слишком длинный заголовок")
         return line
 
-    # -- разбор -----------------------------------------------------------
-
-    def parse(self):
-        os.makedirs(self.folder, exist_ok=True)
-        saved = []
-
-        # Пропускаем преамбулу до первого разделителя.
-        self._fill(len(self.delim) + 4)
-        idx = self.buf.find(self.delim)
-        if idx == -1:
-            raise MultipartError("boundary not found")
-        self.buf = self.buf[idx:]
-
+    def _filename(self):
+        name = None
+        count = 0
         while True:
-            self._fill(len(self.delim) + 2)
-            if not self.buf.startswith(self.delim):
-                break
-            tail = self.buf[len(self.delim):len(self.delim) + 2]
-            if tail == b"--":
-                break                       # закрывающий разделитель -> конец
-            # Съедаем "delim\r\n" перед заголовками части.
-            self.buf = self.buf[len(self.delim):]
-            if self.buf[:2] == b"\r\n":
-                self.buf = self.buf[2:]
+            line = self._line()
+            count += len(line) + 2
+            if count > 65536:
+                raise MultipartError("Слишком большие заголовки части")
+            if not line:
+                return name
+            key, sep, value = line.partition(b":")
+            if sep and key.lower() == b"content-disposition":
+                msg = Message()
+                msg["Content-Disposition"] = value.decode("utf-8", "replace").strip()
+                name = msg.get_filename()
 
-            filename = self._read_part_headers()
-            if filename is None:
-                self._skip_part()           # не-файловое поле — пропускаем
-                continue
-            saved.append(self._stream_file(filename))
-
-        return saved
-
-    def _read_part_headers(self):
-        """Читает заголовки части. Возвращает имя файла или None (не файл)."""
-        filename = None
-        while True:
-            line = self._read_line()
-            if line == b"":
-                break
-            text = line.decode("utf-8", "ignore")
-            if text.lower().startswith("content-disposition"):
-                for item in text.split(";"):
-                    item = item.strip()
-                    if item.startswith("filename="):
-                        filename = item.split("=", 1)[1].strip('"')
-        return filename
-
-    def _stream_file(self, raw_name):
-        """Пишет тело части в файл до следующего разделителя."""
-        name = unique_name(self.folder, sanitize_filename(raw_name))
-        path = os.path.join(self.folder, name)
+    def _body(self, out):
         marker = b"\r\n" + self.delim
-        keep = len(marker)
-        written = 0
-        with open(path, "wb") as out:
-            while True:
-                pos = self.buf.find(marker)
-                if pos != -1:
-                    out.write(self.buf[:pos])
-                    written += pos
-                    self.buf = self.buf[pos + 2:]   # delim остаётся в буфере
-                    break
-                if len(self.buf) > keep:
-                    out.write(self.buf[:-keep])
-                    written += len(self.buf) - keep
-                    self.buf = self.buf[-keep:]
-                if not self._grow() and self.remaining <= 0:
-                    out.write(self.buf)             # тело кончилось без разделителя
-                    written += len(self.buf)
-                    self.buf = b""
-                    break
-        return {"name": name, "size": written}
-
-    def _skip_part(self):
-        """Проматывает тело не-файловой части до следующего разделителя."""
-        marker = b"\r\n" + self.delim
-        keep = len(marker)
+        keep = len(marker) + 2
         while True:
             pos = self.buf.find(marker)
-            if pos != -1:
-                self.buf = self.buf[pos + 2:]
-                return
+            if pos >= 0:
+                self._need(pos + keep)
+                suffix = self.buf[pos+len(marker):pos+keep]
+                if suffix in (b"\r\n", b"--"):
+                    if out:
+                        out.write(self.buf[:pos])
+                    self.buf = self.buf[pos+2:]
+                    return
+                # A boundary-like byte sequence inside a file is just data.
+                if out:
+                    out.write(self.buf[:pos+2])
+                self.buf = self.buf[pos+2:]
+                continue
             if len(self.buf) > keep:
+                if out:
+                    out.write(self.buf[:-keep])
                 self.buf = self.buf[-keep:]
-            if not self._grow() and self.remaining <= 0:
-                self.buf = b""
-                return
+            if not self._grow():
+                raise MultipartError("Файл получен не полностью")
+
+    def parse(self):
+        staged, published = [], []
+        try:
+            if self._line() != self.delim:
+                raise MultipartError("Не найден начальный разделитель")
+            while True:
+                name = self._filename()
+                if name is None:
+                    self._body(None)
+                else:
+                    part = stage_file(self.folder)
+                    staged.append((part.name, name))
+                    with part:
+                        self._body(part)
+                self._need(len(self.delim)+2)
+                if not self.buf.startswith(self.delim):
+                    raise MultipartError("Неверный разделитель")
+                tail = self.buf[len(self.delim):len(self.delim)+2]
+                self.buf = self.buf[len(self.delim)+2:]
+                if tail == b"--":
+                    # The closing delimiter must end the body or a CRLF line.
+                    if self.buf or self.remaining:
+                        self._need(2)
+                        if not self.buf.startswith(b"\r\n"):
+                            raise MultipartError("Неверное завершение запроса")
+                    self.buf = b""
+                    while self.remaining:
+                        self._grow()
+                        self.buf = b""
+                    break
+                if tail != b"\r\n":
+                    raise MultipartError("Неверный разделитель")
+            self.operation.check()
+            with self.store.lock:
+                try:
+                    for part, name in staged:
+                        self.operation.check()
+                        published.append(self.store.publish(part, name, self.folder))
+                except BaseException:
+                    for entry in published:
+                        self.store.rollback(entry)
+                    raise
+            return published
+        finally:
+            for part, _ in staged:
+                Path(part).unlink(missing_ok=True)

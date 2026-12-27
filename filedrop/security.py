@@ -18,33 +18,26 @@ MAX_NAME_LEN = 200
 
 def sanitize_filename(name, fallback="file"):
     """Безопасное имя файла: без частей пути, спецсимволов и зарезервированных имён."""
-    name = os.path.basename(name or "")
+    name = os.path.basename((name or "").replace("\\", "/"))
     name = _BAD_CHARS.sub("_", name).strip().strip(".")
     if not name:
         return fallback
     root, ext = os.path.splitext(name)
-    if root.upper() in _WIN_RESERVED:
+    if root.split(".")[0].rstrip().upper() in _WIN_RESERVED:
         root = "_" + root
-    name = (root + ext)[:MAX_NAME_LEN]
+    ext = ext[:32]
+    name = root[:MAX_NAME_LEN - len(ext)] + ext
+    while len(name.encode("utf-8")) > 240:
+        root = root[:-1]
+        name = root[:MAX_NAME_LEN - len(ext)] + ext
     return name or fallback
-
-
-def unique_name(folder, filename):
-    """Добавляет _1, _2… если файл с таким именем уже существует."""
-    name, ext = os.path.splitext(filename)
-    candidate = filename
-    counter = 1
-    while os.path.exists(os.path.join(folder, candidate)):
-        candidate = f"{name}_{counter}{ext}"
-        counter += 1
-    return candidate
 
 
 def compare_pin(a, b):
     """Сравнение PIN за постоянное время (защита от тайминг-атак)."""
     if not a or not b:
         return False
-    return secrets.compare_digest(str(a), str(b))
+    return secrets.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
 
 
 class RateLimiter:

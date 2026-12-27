@@ -1,30 +1,13 @@
-"""
-FileDrop — обмен файлами между устройствами по локальной сети.
+"""FileDrop entry point, including a frozen executable smoke-test mode."""
+import sys
 
-Точка входа. Вся логика разнесена по пакету filedrop/:
-  filedrop/
-    paths.py        пути и доступ к ресурсам (в т.ч. внутри EXE)
-    config.py       константы и настройки (data/config.json)
-    network.py      локальные IP, формат размера
-    security.py     санитизация имён, PIN, лимит попыток, токены
-    state.py        разделяемое состояние сервера
-    assets.py       редактируемые веб-ресурсы рядом с exe
-    multipart.py    потоковый разбор загрузок
-    archive.py      zip-скачивание нескольких файлов
-    handler.py      HTTP-эндпоинты
-    server.py       запуск HTTP-сервера
-    gui.py          окно tkinter
-    web/            index.html, style.css, app.js
-
-Запуск из исходника:
-  python Main.py            (или  python -m filedrop)
-
-Сборка в EXE:
-  pip install pyinstaller qrcode pillow
-  pyinstaller FileDrop.spec
-"""
-
-from filedrop.gui import main
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--self-test", "--gui-smoke-test"):
+        from filedrop.smoke import run
+        return run(sys.argv[1] == "--gui-smoke-test", sys.argv[2] if len(sys.argv)>2 else None)
+    from filedrop.gui import main as gui_main
+    gui_main()
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
